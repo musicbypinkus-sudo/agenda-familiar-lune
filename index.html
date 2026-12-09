@@ -258,15 +258,17 @@
     const DAYS_SHORT_ES = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
     const DAYS_FULL_ES = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
-    const IS_GAS_ENV = typeof google !== 'undefined' && google.script && google.script.run;
+    // URL de tu Google Apps Script publicado
+    const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbx85A3xwypJ3t1BgcqCSUkZMWExIV-1y1GymsmXwdyTd6FONXE6BHLNjkmrJgkPW2bkQQ/exec';
+    const IS_PREVIEW_SANDBOX = window.location.protocol === 'blob:' || window.location.hostname.includes('usercontent.goog');
 
     const state = {
       view: 'week',
       selectedDate: new Date(),
       filterPerson: 'ALL',
       pendingSearch: '',
-      events: [],
       isDraggingRow: false,
+      events: [],
     };
 
     function toISODate(date) {
@@ -288,10 +290,11 @@
     }
 
     function getStartOfWeek(date) {
-      const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-      const day = d.getDay();
-      const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-      return new Date(d.setDate(diff));
+      const copy = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+      const day = copy.getDay();
+      const diff = day === 0 ? -6 : 1 - day;
+      copy.setDate(copy.getDate() + diff);
+      return copy;
     }
 
     function isSameDay(d1, d2) {
@@ -300,41 +303,32 @@
              d1.getDate() === d2.getDate();
     }
 
-    function generateMockEvents() {
-      const today = new Date();
-      const monday = getStartOfWeek(today);
-      return [
-        { id: 'demo-1', title: 'Pediatra revisión', person: 'Eder', date: toISODate(addDays(monday, 1)), allDay: false, startTime: '10:30', endTime: '11:30', notes: 'Centro de Salud - Llevar cartilla', order: 1 },
-        { id: 'demo-2', title: 'Partido Pádel', person: 'Unai', date: toISODate(addDays(monday, 2)), allDay: false, startTime: '19:00', endTime: '20:30', notes: 'Pista 3 Club Deportivo', order: 2 },
-        { id: 'demo-3', title: 'Pilates', person: 'Ninbe', date: toISODate(addDays(monday, 3)), allDay: false, startTime: '18:00', endTime: '19:00', notes: '', order: 3 },
-        { id: 'demo-4', title: 'Comida con los abuelos', person: 'Familia', date: toISODate(addDays(monday, 5)), allDay: false, startTime: '14:00', endTime: '16:30', notes: 'Llevar postre', order: 4 },
-        { id: 'demo-pending-1', title: 'Revisar seguro del coche', person: 'Unai', date: '', allDay: false, startTime: '', endTime: '', notes: 'Comparar presupuestos antes de renovar', order: 300 },
-        { id: 'demo-pending-2', title: 'Pedir cita dentista Eder', person: 'Ninbe', date: '', allDay: false, startTime: '', endTime: '', notes: 'Revisión semestral', order: 200 },
-        { id: 'demo-pending-3', title: 'Limpiar filtro campana cocina', person: 'Familia', date: '', allDay: false, startTime: '', endTime: '', notes: '', order: 100 }
-      ];
-    }
-
     function loadEvents() {
       const cached = localStorage.getItem('agenda_cached_events');
       if (cached) {
         try {
-          state.events = JSON.parse(cached);
+          const parsed = JSON.parse(cached);
+          // Ignoramos datos antiguos de demostración si los hubiera en caché
+          state.events = Array.isArray(parsed) ? parsed.filter(e => !String(e.id).startsWith('demo-')) : [];
         } catch (e) {}
       }
       render();
 
-      if (!IS_GAS_ENV) {
-        if (!state.events.length) {
-          state.events = generateMockEvents();
-          localStorage.setItem('agenda_cached_events', JSON.stringify(state.events));
-        }
-        render();
+      if (IS_PREVIEW_SANDBOX) {
+        updateSyncIndicator(false);
         return;
       }
 
       updateSyncIndicator(true);
-      google.script.run
-        .withSuccessHandler((result) => {
+      fetch(`${APPS_SCRIPT_URL}?action=getEvents&t=${Date.now()}`, {
+        method: 'GET',
+        redirect: 'follow'
+      })
+        .then(res => {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json();
+        })
+        .then(result => {
           updateSyncIndicator(false);
           if (result && result.status === 'success') {
             state.events = result.data || [];
@@ -344,12 +338,41 @@
             showToast('Error al leer Google Sheets');
           }
         })
-        .withFailureHandler((err) => {
-          console.error(err);
+        .catch(() => {
           updateSyncIndicator(false);
           showToast('Sin conexión: mostrando copia local');
+        });
+    }
+
+    function sendPostToAppsScript(payload, successMsg) {
+      if (IS_PREVIEW_SANDBOX) {
+        if (successMsg) showToast('Guardado localmente (Vista previa)');
+        return;
+      }
+
+      updateSyncIndicator(true);
+      fetch(APPS_SCRIPT_URL, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
+      })
+        .then(res => {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json();
         })
-        .getEvents();
+        .then(result => {
+          updateSyncIndicator(false);
+          if (result && result.status === 'success') {
+            if (successMsg) showToast(successMsg);
+          } else {
+            showToast('Error al sincronizar con la hoja');
+          }
+        })
+        .catch(() => {
+          updateSyncIndicator(false);
+          showToast('Error de conexión al guardar');
+        });
     }
 
     function saveEventToBackend(eventObj, isEdit) {
@@ -362,49 +385,18 @@
       localStorage.setItem('agenda_cached_events', JSON.stringify(state.events));
       render();
 
-      if (!IS_GAS_ENV) {
-        showToast(isEdit ? 'Evento actualizado' : 'Evento añadido');
-        return;
-      }
-
-      updateSyncIndicator(true);
-      google.script.run
-        .withSuccessHandler((result) => {
-          updateSyncIndicator(false);
-          if (result && result.status === 'success') {
-            showToast('Guardado en Google Sheets ✓');
-          } else {
-            showToast('Error al guardar en la hoja');
-          }
-        })
-        .withFailureHandler((err) => {
-          console.error(err);
-          updateSyncIndicator(false);
-          showToast('Error de conexión al guardar');
-        })
-        .saveEvent(eventObj, isEdit);
+      sendPostToAppsScript(
+        { action: 'save', event: eventObj, isEdit: isEdit },
+        'Guardado en Google Sheets ✓'
+      );
     }
 
     function persistPendingOrder(orderUpdates) {
       localStorage.setItem('agenda_cached_events', JSON.stringify(state.events));
-      if (!IS_GAS_ENV) {
-        showToast('Orden actualizado');
-        return;
-      }
-
-      updateSyncIndicator(true);
-      google.script.run
-        .withSuccessHandler((result) => {
-          updateSyncIndicator(false);
-          if (result && result.status === 'success') {
-            showToast('Orden guardado ✓');
-          }
-        })
-        .withFailureHandler(() => {
-          updateSyncIndicator(false);
-          showToast('Error al guardar el orden');
-        })
-        .updateTasksOrder(orderUpdates);
+      sendPostToAppsScript(
+        { action: 'reorder', updates: orderUpdates },
+        'Orden guardado ✓'
+      );
     }
 
     function deleteEventFromBackend(eventId) {
@@ -412,27 +404,10 @@
       localStorage.setItem('agenda_cached_events', JSON.stringify(state.events));
       render();
 
-      if (!IS_GAS_ENV) {
-        showToast('Evento eliminado');
-        return;
-      }
-
-      updateSyncIndicator(true);
-      google.script.run
-        .withSuccessHandler((result) => {
-          updateSyncIndicator(false);
-          if (result && result.status === 'success') {
-            showToast('Eliminado de Google Sheets ✓');
-          } else {
-            showToast('Error al eliminar');
-          }
-        })
-        .withFailureHandler((err) => {
-          console.error(err);
-          updateSyncIndicator(false);
-          showToast('Error de conexión al eliminar');
-        })
-        .deleteEvent(eventId);
+      sendPostToAppsScript(
+        { action: 'delete', id: eventId },
+        'Eliminado de Google Sheets ✓'
+      );
     }
 
     function updateSyncIndicator(isSpinning) {
